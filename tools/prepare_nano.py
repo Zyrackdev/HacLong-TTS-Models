@@ -6,6 +6,7 @@ import pathlib
 import subprocess
 import sys
 import urllib.request
+import shutil
 
 from huggingface_hub import HfApi, hf_hub_download
 
@@ -13,9 +14,47 @@ root = pathlib.Path("review")
 root.mkdir(exist_ok=True)
 
 repo = "pnnbao-ump/VieNeu-TTS-v3-Nano"
+upstream = "pnnbao97/VieNeu-TTS"
+
 rev = HfApi().model_info(repo).sha
 
 print("Nano model revision:", rev, flush=True)
+
+# Resolve upstream source before downloading models.
+
+commit = subprocess.check_output(
+    [
+        "git",
+        "ls-remote",
+        f"https://github.com/{upstream}.git",
+        "HEAD",
+    ],
+    text=True,
+    timeout=60,
+).split()[0]
+
+if len(commit) != 40 or any(
+    c not in "0123456789abcdef" for c in commit
+):
+    raise ValueError("Invalid upstream commit")
+
+print("Upstream voices commit:", commit, flush=True)
+
+url = (
+    f"https://raw.githubusercontent.com/{upstream}/"
+    f"{commit}/src/vieneu/assets/voices_v3_nano.json"
+)
+
+print("Downloading Nano voices:", url, flush=True)
+
+with urllib.request.urlopen(url, timeout=60) as r:
+    (root / "voices.json").write_bytes(r.read())
+
+voices = json.loads(
+    (root / "voices.json").read_text()
+)
+
+print("Available voices:", len(voices["presets"]), flush=True)
 
 rows = []
 
@@ -34,50 +73,19 @@ for name in [
     )
 
     target = root / name
-    target.write_bytes(p.read_bytes())
+    shutil.copyfile(p, target)
 
-    with p.open("rb") as f:
+    with target.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
 
     rows.append({
         "path": name,
-        "bytes": p.stat().st_size,
+        "bytes": target.stat().st_size,
         "sha256": sha,
         "url": f"https://huggingface.co/{repo}/resolve/{rev}/{name}",
     })
 
     print("Verified:", name, flush=True)
-
-# Resolve upstream commit without GitHub REST API.
-
-commit = subprocess.check_output(
-    [
-        "git",
-        "ls-remote",
-        "https://github.com/pnnbao-ump/VieNeu-TTS.git",
-        "HEAD",
-    ],
-    text=True,
-    timeout=60,
-).split()[0]
-
-if len(commit) != 40 or any(
-    c not in "0123456789abcdef" for c in commit
-):
-    raise ValueError("Invalid upstream commit")
-
-print("Upstream voices commit:", commit, flush=True)
-
-url = (
-    "https://raw.githubusercontent.com/"
-    f"pnnbao-ump/VieNeu-TTS/{commit}/"
-    "src/vieneu/assets/voices_v3_nano.json"
-)
-
-print("Downloading Nano voices:", url, flush=True)
-
-with urllib.request.urlopen(url, timeout=60) as r:
-    (root / "voices.json").write_bytes(r.read())
 
 print("Building nano.pack", flush=True)
 
