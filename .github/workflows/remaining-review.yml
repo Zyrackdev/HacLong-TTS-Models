@@ -1,0 +1,95 @@
+name: Remaining TTS model review
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [turbo, codec, korva, sea-g2p]
+    env:
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install huggingface_hub==0.30.2 numpy==2.2.6
+      - name: Prepare and hash assets
+        run: |
+          python - <<'PYCODE'
+          import hashlib, json, pathlib, shutil, subprocess, os
+          from huggingface_hub import HfApi, hf_hub_download
+          import numpy as np
+          import struct
+          root = pathlib.Path('review'); root.mkdir(exist_ok=True)
+          rows = []
+          revisions = {}
+          def record(p, url=None):
+              with p.open('rb') as f:
+                  if f.read(100).startswith(b'version https://git-lfs.github.com/spec/v1'): raise ValueError('LFS pointer: '+str(p))
+                  f.seek(0); sha = hashlib.file_digest(f, 'sha256').hexdigest()
+              if not p.stat().st_size: raise ValueError('Empty asset: '+str(p))
+              rows.append(dict(path=str(p.relative_to(root)), bytes=p.stat().st_size, sha256=sha, url=url))
+              print('Verified', p, flush=True)
+          def hf(repo, names, prefix=''):
+              rev = HfApi().model_info(repo).sha; revisions[repo] = rev
+              available = set(HfApi().list_repo_files(repo, revision=rev))
+              if not names: names = sorted(n for n in available if n.startswith(('onnx/', 'voice_styles/')))
+              if not names or any(prefix+n not in available for n in names): raise ValueError('Missing files in '+repo+': '+str([prefix+n for n in names if prefix+n not in available]))
+              for n in names:
+                  p = root/n; p.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(hf_hub_download(repo, prefix+n, revision=rev), p)
+                  record(p, f'https://huggingface.co/{repo}/resolve/{rev}/{prefix+n}')
+          def git_asset(repo, path, name):
+              import urllib.request
+              rev = subprocess.check_output(['git','ls-remote',f'https://github.com/{repo}.git','HEAD'],text=True,timeout=60).split()[0]
+              if len(rev)!=40 or any(c not in '0123456789abcdef' for c in rev): raise ValueError('Invalid commit')
+              revisions[repo]=rev
+              url=f'https://raw.githubusercontent.com/{repo}/{rev}/{path}'
+              with urllib.request.urlopen(url,timeout=120) as r, (root/name).open('wb') as f: shutil.copyfileobj(r,f)
+              record(root/name,url)
+          engine=os.environ['ENGINE']
+          if engine=='turbo':
+              git_asset('pnnbao97/VieNeu-TTS','src/vieneu/assets/voices_v3_turbo.json','voices.json')
+              hf('pnnbao-ump/VieNeu-TTS-v3-Turbo',['config.json','tokenizer.json','vieneu_v3_heads.npz','vieneu_prefill.onnx','vieneu_decode_step.onnx','vieneu_acoustic_cached.onnx','vieneu_backbone_shared.data'],'onnx_int8/')
+              c=json.loads((root/'config.json').read_text()); z=np.load(root/'vieneu_v3_heads.npz',allow_pickle=False)
+              with (root/'heads.pack').open('wb') as f:
+                  f.write(b'TURH1')
+                  keys=['audio_pad_token_id','default_style_token_id','text_prompt_start_token_id','text_prompt_end_token_id','speech_generation_start_token_id','speech_generation_end_token_id','audio_ref_slot_token_id','num_hidden_layers','local_num_hidden_layers','local_num_attention_heads','hidden_size']
+                  defaults={'default_style_token_id':16,'local_num_hidden_layers':1,'local_num_attention_heads':8}
+                  for k in keys: f.write(struct.pack('>i',int(c[k] if k in c else defaults[k])))
+                  for k in ['text_emb','audio_emb','xvec_w','xvec_b','xvec_ln_w','xvec_ln_b','xvec_ln_eps']:
+                      a=np.asarray(z[k],dtype='>f4'); f.write(struct.pack('>i',a.ndim)); f.write(struct.pack('>'+'i'*a.ndim,*a.shape)); f.write(a.tobytes())
+              d=json.loads((root/'voices.json').read_text())
+              with (root/'voices.pack').open('wb') as f:
+                  def integer(n): f.write(struct.pack('>i',n))
+                  def string(s): b=s.encode(); integer(len(b)); f.write(b)
+                  f.write(b'TURV1'); string(d['default_voice']); integer(len(d['presets']))
+                  for name,v in d['presets'].items():
+                      string(name); string(v['description']); s=v['speaker_emb']; integer(len(s)); f.write(struct.pack('>'+str(len(s))+'f',*s)); codes=v['codes']; integer(len(codes)); integer(len(codes[0]))
+                      for row in codes:
+                          assert len(row)==len(codes[0]); f.write(struct.pack('>'+str(len(row))+'i',*row))
+              print('Voices:',len(d['presets'])); record(root/'heads.pack'); record(root/'voices.pack')
+          elif engine=='codec':
+              hf('OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX',['moss_audio_tokenizer_decode_full.onnx','moss_audio_tokenizer_decode_step.onnx','moss_audio_tokenizer_decode_shared.data','codec_browser_onnx_meta.json'])
+          elif engine=='korva':
+              hf('dogenthq/KorvaTTS',[])
+              for n in ['tts.json','unicode_indexer.json','duration_predictor.onnx','text_encoder.onnx','vector_estimator.onnx','vocoder.onnx']:
+                  assert (root/'onnx'/n).is_file(), n
+              assert list((root/'voice_styles').glob('*.json'))
+          elif engine=='sea-g2p':
+              git_asset('pnnbao97/sea-g2p','python/sea_g2p/sea_g2p.bin','sea_g2p.bin')
+          else: raise ValueError(engine)
+          evidence=dict(engine=engine,revisions=revisions,license_reviewed=False,files=rows)
+          (root/'evidence.json').write_text(json.dumps(evidence,indent=2)); print(json.dumps(evidence,indent=2))
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: review-${{ matrix.engine }}
+          path: review/evidence.json
+          if-no-files-found: error
+          retention-days: 7
