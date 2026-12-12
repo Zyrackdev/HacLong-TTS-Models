@@ -1,0 +1,172 @@
+name: Publish pinned VieNeu compatibility packs
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [nano, turbo]
+    env:
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install huggingface_hub==0.30.2 numpy==2.2.6
+      - name: Reproduce pinned assets and collect license evidence
+        run: |
+          python - <<'PYCODE'
+          import hashlib, json, pathlib, shutil, subprocess, os
+          from huggingface_hub import HfApi, hf_hub_download
+          import numpy as np
+          import struct
+          root = pathlib.Path('review'); root.mkdir(exist_ok=True)
+          rows = []
+          revisions = {}
+          PIN = {'pnnbao-ump/VieNeu-TTS-v3-Nano': '58743fbdfbc6675cfdbe7b6f6d75489660cb16d9', 'pnnbao-ump/VieNeu-TTS-v3-Turbo': 'b5daee790bf7f94da74232259b4d8388dd2b80a7', 'pnnbao97/VieNeu-TTS': 'e5013a1cadc2c754e292edc89bc7da0abfb42c96', 'pnnbao97/sea-g2p': 'b98ca19a1365662d70b06bf4e85dd97256629f65', 'dogenthq/KorvaTTS': 'e5c8c218e93c1d8daa53bfe0e62b8fbc5a5e991d', 'OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX': 'ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae'}
+          def record(p, url=None):
+              with p.open('rb') as f:
+                  if f.read(100).startswith(b'version https://git-lfs.github.com/spec/v1'): raise ValueError('LFS pointer: '+str(p))
+                  f.seek(0); sha = hashlib.file_digest(f, 'sha256').hexdigest()
+              if not p.stat().st_size: raise ValueError('Empty asset: '+str(p))
+              rows.append(dict(path=str(p.relative_to(root)), bytes=p.stat().st_size, sha256=sha, url=url))
+              print('Verified', p, flush=True)
+          def hf(repo, names, prefix=''):
+              rev = PIN[repo]; revisions[repo] = rev
+              available = set(HfApi().list_repo_files(repo, revision=rev))
+              if not names: names = sorted(n for n in available if n.startswith(('onnx/', 'voice_styles/')))
+              if not names or any(prefix+n not in available for n in names): raise ValueError('Missing files in '+repo+': '+str([prefix+n for n in names if prefix+n not in available]))
+              for n in names:
+                  p = root/n; p.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(hf_hub_download(repo, prefix+n, revision=rev), p)
+                  record(p, f'https://huggingface.co/{repo}/resolve/{rev}/{prefix+n}')
+          def git_asset(repo, path, name):
+              import urllib.request
+              rev = PIN[repo]
+              if len(rev)!=40 or any(c not in '0123456789abcdef' for c in rev): raise ValueError('Invalid commit')
+              revisions[repo]=rev
+              url=f'https://raw.githubusercontent.com/{repo}/{rev}/{path}'
+              with urllib.request.urlopen(url,timeout=120) as r, (root/name).open('wb') as f: shutil.copyfileobj(r,f)
+              record(root/name,url)
+          engine=os.environ['ENGINE']
+          if engine=='nano':
+              git_asset('pnnbao97/VieNeu-TTS','src/vieneu/assets/voices_v3_nano.json','voices.json')
+              hf('pnnbao-ump/VieNeu-TTS-v3-Nano',['config.json','constants.npz','duration_predictor.onnx','text_encoder.onnx','vector_estimator.onnx','codec_decoder.onnx'])
+              c=json.loads((root/'config.json').read_text()); v=json.loads((root/'voices.json').read_text()); n=np.load(root/'constants.npz',allow_pickle=False)
+              with (root/'nano.pack').open('wb') as f:
+                  def i(x): f.write(struct.pack('>i',x))
+                  def s(x): b=x.encode(); i(len(b)); f.write(b)
+                  def tensor(x,shape):
+                      x=np.asarray(x,dtype=np.float32); assert x.shape==shape and np.isfinite(x).all(); f.write(x.astype('>f4').tobytes())
+                  f.write(b'NANO1'); i(c['bos_id']); i(c['eos_id']); i(c['pad_id']); f.write(struct.pack('>d',c.get('flow_fps',24000/256/6)))
+                  for m in (c['vocab'],c.get('emotion_tags',{})):
+                      i(len(m))
+                      for k,val in m.items():
+                          s(k); i(val) if m is c['vocab'] else s(val)
+                  tensor(n['null_spk'],(192,)); tensor(n['null_style'],(50,256)); s(v.get('default_voice') or next(iter(v['presets']))); i(len(v['presets']))
+                  for name,voice in v['presets'].items():
+                      s(name); tensor(voice['speaker_emb'],(192,)); tensor(voice['style'],(50,256))
+              assert len(v['presets'])==11
+              record(root/'nano.pack')
+          elif engine=='turbo':
+              git_asset('pnnbao97/VieNeu-TTS','src/vieneu/assets/voices_v3_turbo.json','voices.json')
+              hf('pnnbao-ump/VieNeu-TTS-v3-Turbo',['config.json','tokenizer.json','vieneu_v3_heads.npz','vieneu_prefill.onnx','vieneu_decode_step.onnx','vieneu_acoustic_cached.onnx','vieneu_backbone_shared.data'],'onnx_int8/')
+              c=json.loads((root/'config.json').read_text()); z=np.load(root/'vieneu_v3_heads.npz',allow_pickle=False)
+              with (root/'heads.pack').open('wb') as f:
+                  f.write(b'TURH1')
+                  keys=['audio_pad_token_id','default_style_token_id','text_prompt_start_token_id','text_prompt_end_token_id','speech_generation_start_token_id','speech_generation_end_token_id','audio_ref_slot_token_id','num_hidden_layers','local_num_hidden_layers','local_num_attention_heads','hidden_size']
+                  defaults={'default_style_token_id':16,'local_num_hidden_layers':1,'local_num_attention_heads':8}
+                  for k in keys: f.write(struct.pack('>i',int(c[k] if k in c else defaults[k])))
+                  for k in ['text_emb','audio_emb','xvec_w','xvec_b','xvec_ln_w','xvec_ln_b','xvec_ln_eps']:
+                      a=np.asarray(z[k],dtype='>f4'); f.write(struct.pack('>i',a.ndim)); f.write(struct.pack('>'+'i'*a.ndim,*a.shape)); f.write(a.tobytes())
+              d=json.loads((root/'voices.json').read_text())
+              with (root/'voices.pack').open('wb') as f:
+                  def integer(n): f.write(struct.pack('>i',n))
+                  def string(s): b=s.encode(); integer(len(b)); f.write(b)
+                  f.write(b'TURV1'); string(d['default_voice']); integer(len(d['presets']))
+                  for name,v in d['presets'].items():
+                      string(name); string(v['description']); s=v['speaker_emb']; integer(len(s)); f.write(struct.pack('>'+str(len(s))+'f',*s)); codes=v['codes']; integer(len(codes)); integer(len(codes[0]))
+                      for row in codes:
+                          assert len(row)==len(codes[0]); f.write(struct.pack('>'+str(len(row))+'i',*row))
+              assert len(d['presets'])==25; print('Voices:',len(d['presets'])); record(root/'heads.pack'); record(root/'voices.pack')
+          elif engine=='codec':
+              hf('OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX',['moss_audio_tokenizer_decode_full.onnx','moss_audio_tokenizer_decode_step.onnx','moss_audio_tokenizer_decode_shared.data','codec_browser_onnx_meta.json'])
+          elif engine=='korva':
+              hf('dogenthq/KorvaTTS',[])
+              for n in ['tts.json','unicode_indexer.json','duration_predictor.onnx','text_encoder.onnx','vector_estimator.onnx','vocoder.onnx']:
+                  assert (root/'onnx'/n).is_file(), n
+              assert len(list((root/'voice_styles').glob('*.json')))==10
+          elif engine=='sea-g2p':
+              git_asset('pnnbao97/sea-g2p','python/sea_g2p/sea_g2p.bin','sea_g2p.bin')
+          else: raise ValueError(engine)
+          evidence=dict(engine=engine,revisions=revisions,license_reviewed=False,files=rows)
+          (root/'evidence.json').write_text(json.dumps(evidence,indent=2)); print(json.dumps(evidence,indent=2))
+          expected={'nano.pack':'232289b58a9f75070049814e328027cc395d85037b63ca310ff31df171be036a','heads.pack':'24176fdaa272287a3806271f054d785e13bb8c1185b53ad401a09c5c957f4c4f','voices.pack':'bd3a5c0fa33dfc948093c9e29affc3ee99c6f91e16eb666238990cea1cdcda06','sea_g2p.bin':'4346e690d0711ebc5231e7a42c5c88aaf6e40377e894b4617c018fd81c6f4096'}
+          for row in rows:
+              if row['path'] in expected and row['sha256']!=expected[row['path']]: raise ValueError('Changed pack/dictionary: '+row['path'])
+          # Collect license evidence at exact revisions, without granting clearance.
+          import urllib.request
+          lic={}
+          for repo,rev in revisions.items():
+              if repo in ('pnnbao97/VieNeu-TTS','pnnbao97/sea-g2p'):
+                  urls=[f'https://raw.githubusercontent.com/{repo}/{rev}/{name}' for name in ['LICENSE','NOTICE','README.md']]
+              else:
+                  urls=[f'https://huggingface.co/{repo}/resolve/{rev}/{name}' for name in ['README.md','LICENSE','NOTICE']]
+              for url in urls:
+                  try:
+                      with urllib.request.urlopen(url,timeout=60) as r: data=r.read(2000000)
+                      lic[url]={'text':data.decode('utf-8',errors='replace'),'sha256':hashlib.sha256(data).hexdigest()}
+                  except Exception as e: lic[url]={'error':str(e)}
+          (root/'license-evidence.json').write_text(json.dumps(lic,ensure_ascii=False,indent=2))
+
+          PYCODE
+      - name: Prepare release assets and notices
+        run: |
+          python - <<'PYCODE'
+          import json, pathlib, shutil, hashlib
+          root=pathlib.Path('review'); out=pathlib.Path('release'); out.mkdir()
+          import os
+          engine=os.environ['ENGINE']
+          docs=json.loads((root/'license-evidence.json').read_text())
+          for url, row in docs.items():
+              if 'text' not in row: raise ValueError('Missing license evidence: '+url)
+              name=('upstream' if 'raw.githubusercontent.com' in url else 'model')+'-'+url.rsplit('/',1)[-1]
+              (out/(engine+'-'+name)).write_text(row['text'])
+          for name in (['nano.pack'] if engine=='nano' else ['heads.pack','voices.pack']): shutil.copyfile(root/name,out/name)
+          shutil.copyfile(root/'evidence.json',out/(engine+'-evidence.json'))
+          (out/(engine+'-MODIFICATIONS.txt')).write_text('HacLong converts original VieNeu model constants and preset voice data into binary runtime packs. Original authors and license retained. See accompanying LICENSE, NOTICE and model card. No voice training or cloning performed.\n')
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.engine }}
+          path: release/
+          if-no-files-found: error
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Verify and publish immutable version
+        run: |
+          set -eu
+          cd release
+          echo '232289b58a9f75070049814e328027cc395d85037b63ca310ff31df171be036a  nano.pack' | sha256sum -c -
+          echo '24176fdaa272287a3806271f054d785e13bb8c1185b53ad401a09c5c957f4c4f  heads.pack' | sha256sum -c -
+          echo 'bd3a5c0fa33dfc948093c9e29affc3ee99c6f91e16eb666238990cea1cdcda06  voices.pack' | sha256sum -c -
+          tag=tts-packs-v1
+          if gh release view "$tag" >/dev/null 2>&1; then echo 'Release already exists; refusing overwrite'; exit 1; fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title 'HacLong TTS compatibility packs v1' --notes 'Converted VieNeu Nano and Turbo runtime packs. Apache-2.0; original attribution and modification notices included. Experimental Android compatibility assets, not an Android inference certification.' --prerelease ./*
